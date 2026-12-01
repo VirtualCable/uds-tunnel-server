@@ -35,7 +35,9 @@ use base64::{Engine as _, engine::general_purpose};
 use shared::{
     crypt::{
         Crypt,
-        kem::{CIPHERTEXT_SIZE, CipherText, PRIVATE_KEY_SIZE, PrivateKey, decapsulate},
+        kem::{
+            CIPHERTEXT_SIZE, CipherText, PRIVATE_KEY_SIZE, PrivateKey, TICKET_SUITE, decapsulate,
+        },
         tunnel::derive_tunnel_material,
         types::SharedSecret,
     },
@@ -156,6 +158,14 @@ impl EncryptedTicketResponse {
         ticket_id: &Ticket,
         private_key: &[u8; PRIVATE_KEY_SIZE],
     ) -> Result<serde_json::Value> {
+        // Fail closed on unknown suite tags before touching any key material.
+        if self.algorithm != TICKET_SUITE {
+            return Err(anyhow::format_err!(
+                "Unsupported encryption algorithm: {}",
+                self.algorithm
+            ));
+        }
+
         let kem_private_key = PrivateKey::from(private_key);
 
         // Extract shared_secret from KEM ciphertext
@@ -188,6 +198,9 @@ impl EncryptedTicketResponse {
 mod tests {
     use super::*;
 
+    use crate::broker::tests::{TICKET_ID, TICKET_RESPONSE_JSON};
+    use shared::crypt::kem::debug::get_debug_kem_keypair_1024;
+
     fn make_response_with_n_remotes(n: usize) -> TicketResponse {
         let remotes = (0..n)
             .map(|i| TicketRemote {
@@ -201,6 +214,19 @@ mod tests {
             shared_secret: None,
             enable_udp: false,
         }
+    }
+
+    #[test]
+    fn recover_rejects_unknown_algorithm() {
+        let mut value: serde_json::Value = serde_json::from_str(TICKET_RESPONSE_JSON).unwrap();
+        value["algorithm"] = serde_json::Value::String("AES-256-GCM".to_string());
+        let resp: EncryptedTicketResponse = serde_json::from_value(value).unwrap();
+        let ticket: Ticket = TICKET_ID.as_bytes().try_into().unwrap();
+        let (private_key, _) = get_debug_kem_keypair_1024();
+        let err = resp
+            .recover_data_from_json(&ticket, &private_key)
+            .expect_err("legacy algorithm tag must be rejected");
+        assert!(err.to_string().contains("Unsupported encryption algorithm"));
     }
 
     #[test]

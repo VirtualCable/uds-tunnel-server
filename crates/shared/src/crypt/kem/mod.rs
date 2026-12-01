@@ -7,22 +7,32 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 // reexport Ciphertext, PrivateKey, decapsulate, generate_keypair
 pub use libcrux_ml_kem::{
     KEY_GENERATION_SEED_SIZE,
-    mlkem768::{
-        MlKem768Ciphertext as CipherText, MlKem768PrivateKey as PrivateKey,
-        MlKem768PublicKey as PublicKey, decapsulate, encapsulate, generate_key_pair,
+    mlkem1024::{
+        MlKem1024Ciphertext as CipherText, MlKem1024PrivateKey as PrivateKey,
+        MlKem1024PublicKey as PublicKey, decapsulate, encapsulate, generate_key_pair,
     },
 };
 
 #[cfg(not(any(test, feature = "test-utils")))]
 use rand::Rng;
 
-// Note, changes to kem size (1024, 768 or 512) will need to update also PRIVATE_KEY_SIZE and CIPHERTEXT_SIZE
-pub const PRIVATE_KEY_SIZE: usize = 2400;
-pub const PUBLIC_KEY_SIZE: usize = 1184;
-pub const CIPHERTEXT_SIZE: usize = 1088;
+// Note, changes to kem size (1024, 768 or 512) will need to update also
+// PRIVATE_KEY_SIZE, PUBLIC_KEY_SIZE and CIPHERTEXT_SIZE, plus TICKET_SUITE.
+// ML-KEM-1024 (FIPS 203, category 5) wire sizes. Must match the broker
+// (pqcrypto ml_kem_1024) and the client (libcrux mlkem1024).
+pub const PRIVATE_KEY_SIZE: usize = 3168;
+pub const PUBLIC_KEY_SIZE: usize = 1568;
+pub const CIPHERTEXT_SIZE: usize = 1568;
 
-// `Copy` and `Clone` are intentionally NOT derived: the 2400-byte
-// ML-KEM-768 private key must not be implicitly duplicated on every
+/// Wire suite tag for the KEM-encrypted ticket exchange (KEM + AEAD), carried
+/// in the `algorithm` field of the broker's encrypted response. Unrecognized
+/// tags are rejected (fail closed); this is the agility hook for future
+/// suites. Must match the broker (`TICKET_SUITE` in `uds.core.managers.crypto`)
+/// and the client (`crypt::consts::TICKET_SUITE`) constants byte-for-byte.
+pub const TICKET_SUITE: &str = "MLKEM1024-AES-256-GCM";
+
+// `Copy` and `Clone` are intentionally NOT derived: the 3168-byte
+// ML-KEM-1024 private key must not be implicitly duplicated on every
 // assignment. Callers that need the bytes take ownership of the
 // `KeyPair` returned by `comms_keypair()` and move the arrays out
 // field-by-field.
@@ -47,7 +57,7 @@ static KEM_KEYPAIR: OnceLock<KeyPair> = OnceLock::new();
 
 /// Returns a borrow to the process-wide KEM keypair, initialised on
 /// the first call. The slot is populated exactly once for the life of
-/// the process: in production a random ML-KEM-768 keypair is generated
+/// the process: in production a random ML-KEM-1024 keypair is generated
 /// the first time we talk to the broker; under `cfg(test)` / the
 /// `test-utils` feature we seed the slot with the deterministic
 /// `kem::debug` keypair so integration tests have stable ciphertext to
@@ -56,7 +66,7 @@ pub fn comms_keypair() -> &'static KeyPair {
     KEM_KEYPAIR.get_or_init(|| {
         #[cfg(any(test, feature = "test-utils"))]
         let keypair = {
-            let (private_key, public_key) = crate::crypt::kem::debug::get_debug_kem_keypair_768();
+            let (private_key, public_key) = crate::crypt::kem::debug::get_debug_kem_keypair_1024();
             KeyPair {
                 private_key,
                 public_key,
@@ -95,7 +105,7 @@ fn gen_keypair() -> Result<(Vec<u8>, Vec<u8>)> {
     ))
 }
 
-// Test-only module: contains a hardcoded ML-KEM-768 keypair used by the
+// Test-only module: contains a hardcoded ML-KEM-1024 keypair used by the
 // integration tests. Gated behind the `test-utils` feature (plus `cfg(test)`
 // for in-crate tests) so the private key never ends up in the release
 // binary's `.rodata`. Downstream crates enable the feature from their
@@ -109,11 +119,11 @@ mod tests {
 
     /// The deterministic test keypair must agree with the constants
     /// `kem::debug` ships. This catches drift between the constants
-    /// used at compile time and the `get_debug_kem_keypair_768`
+    /// used at compile time and the `get_debug_kem_keypair_1024`
     /// function that the `cfg(test)` branch of `comms_keypair` calls.
     #[test]
     fn test_debug_keypair_matches_constants() {
-        let (private_key, public_key) = crate::crypt::kem::debug::get_debug_kem_keypair_768();
+        let (private_key, public_key) = crate::crypt::kem::debug::get_debug_kem_keypair_1024();
         assert_eq!(private_key.len(), PRIVATE_KEY_SIZE);
         assert_eq!(public_key.len(), PUBLIC_KEY_SIZE);
     }

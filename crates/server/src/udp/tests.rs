@@ -367,7 +367,7 @@ mod e2e {
     /// public key + AES-256-GCM of the JSON payload under the derived
     /// payload key.
     fn build_broker_response(ticket: &Ticket, remote: SocketAddr, enable_udp: bool) -> String {
-        let (_private, public_key_bytes) = kem::debug::get_debug_kem_keypair_768();
+        let (_private, public_key_bytes) = kem::debug::get_debug_kem_keypair_1024();
         let public_key = kem::PublicKey::from(&public_key_bytes);
         // Fixed encapsulation randomness: fine for a test vector.
         let (kem_ciphertext, kem_shared_secret) = encapsulate(&public_key, [7u8; 32]);
@@ -387,7 +387,7 @@ mod e2e {
         .unwrap();
 
         serde_json::json!({
-            "algorithm": "AES-256-GCM",
+            "algorithm": "MLKEM1024-AES-256-GCM",
             "ciphertext": general_purpose::STANDARD.encode(kem_ciphertext.as_slice()),
             "data": general_purpose::STANDARD.encode(data),
         })
