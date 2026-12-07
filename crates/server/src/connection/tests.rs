@@ -557,6 +557,70 @@ async fn test_connection_per_ip_cap_rejection_notifies_stop() -> anyhow::Result<
     Ok(())
 }
 
+/// Regression test (strix tunnel-server_5889 vuln-0001): the per-remote
+/// session cap must key on the source **IP**, never on the full
+/// `ip:port`. With the old full-SocketAddr comparison, every reconnect
+/// from the same host arrived with a fresh ephemeral source port, the
+/// counter always read 0, and a configured cap of 1 never fired.
+#[serial_test::serial(config, manager)]
+#[tokio::test]
+async fn test_connection_per_ip_cap_keys_on_ip_not_port() -> anyhow::Result<()> {
+    let (server, _mock, mut client_stream, _stop, ticket) =
+        setup_testing_connection(false, false).await;
+
+    // Drive handshake #1 to completion: one session registered with
+    // source 127.0.0.1:0 (the setup's fake_src_ip).
+    let mut signature_buf = vec![0u8; HANDSHAKE_V2_SIGNATURE.len() + 1];
+    signature_buf[..HANDSHAKE_V2_SIGNATURE.len()].copy_from_slice(HANDSHAKE_V2_SIGNATURE);
+    signature_buf[HANDSHAKE_V2_SIGNATURE.len()] = HandshakeCommand::Open.into();
+    signature_buf.extend_from_slice(ticket.as_ref());
+    client_stream.write_all(&signature_buf).await?;
+    let (mut out1, mut in1) = create_out_int_crypts(&ticket)?;
+    out1.write(&mut client_stream, TEST_STREAM_CHANNEL_ID, ticket.as_ref())
+        .await?;
+    let mut buffer: PacketBuffer = PacketBuffer::new();
+    let _open_response = in1.read(&mut client_stream, &mut buffer).await?;
+    let session_manager = SessionManager::get_instance();
+    assert_eq!(
+        session_manager.count(),
+        1,
+        "setup session must be registered before the cap test"
+    );
+
+    // Cap of one per source IP, exercised from the SAME IP on a
+    // DIFFERENT source port.
+    let _cap_restore = SessionCapRestore::snapshot();
+    config::get().write().unwrap().max_sessions_per_remote = Some(1);
+
+    let second_src: SocketAddr = "127.0.0.1:55555".parse().unwrap();
+    let (mut client2, server2) = tokio::io::duplex(1024);
+    let (r2, w2) = tokio::io::split(server2);
+    let (mut out2, _in2) = create_out_int_crypts(&ticket)?;
+    let task = tokio::spawn(handle_connection(r2, w2, second_src));
+
+    // The server stalls 1 s (cap indistinguishable from a slow broker)
+    // and then closes the stream without an OpenResponse.
+    send_open_handshake(&mut client2, &ticket, &mut out2).await?;
+    let _ = client2.shutdown().await;
+
+    // JoinHandle: Elapsed (first `?`) + JoinError (second `?`) + the
+    // connection's own Result<(), ErrorWithAddres>.
+    let res = tokio::time::timeout(std::time::Duration::from_secs(10), task).await??;
+    let res = res.map_err(|e| e.to_string());
+    assert!(
+        matches!(res, Err(ref m) if m.contains("session cap for remote")),
+        "second handshake from the same IP must be rejected by the per-IP cap, got: {:?}",
+        res
+    );
+    assert_eq!(
+        session_manager.count(),
+        1,
+        "cap-rejected handshake must not register a session"
+    );
+    let _ = server;
+    Ok(())
+}
+
 /// Contract test: when the global session cap refuses the registration,
 /// the Session — which already owns the notify ticket handed over by the
 /// connect guard — is dropped and its `Drop` reports the zero-traffic stop.

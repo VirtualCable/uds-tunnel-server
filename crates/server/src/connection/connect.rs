@@ -180,7 +180,7 @@ where
                     per_remote
                 );
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                return Err(anyhow::anyhow!("session cap for remote {} reached", src_ip));
+                return Err(anyhow::anyhow!("session cap for remote {} reached", src_ip.ip()));
             }
 
             let stop = Trigger::new();

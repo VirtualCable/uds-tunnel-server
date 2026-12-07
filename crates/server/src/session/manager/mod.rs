@@ -293,9 +293,18 @@ impl SessionManager {
     /// the given remote. O(N) — only call when a per-IP cap is
     /// configured, otherwise the global `add_session` cap already
     /// bounds the active set.
+    /// Count sessions sharing the same source **IP** as `remote`.
+    ///
+    /// Keyed on the IP component only, never on the full `SocketAddr`:
+    /// for direct (non-PROXY v2) connections every reconnect arrives from
+    /// a fresh ephemeral source port, so comparing the port would make
+    /// the counter read 0 forever and the cap would never trigger. With
+    /// PROXY v2 the header already carries the real client address, so
+    /// this also never lumps all frontend clients under the frontend's
+    /// own address.
     pub fn count_by_remote(&self, remote: std::net::SocketAddr) -> usize {
         let sessions = self.sessions.read().unwrap_or_else(|e| e.into_inner());
-        sessions.values().filter(|s| s.src_ip() == remote).count()
+        sessions.values().filter(|s| s.src_ip().ip() == remote.ip()).count()
     }
 
     pub async fn start_server(&self, id: &SessionId) -> Result<()> {
