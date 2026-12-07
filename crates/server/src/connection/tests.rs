@@ -520,10 +520,11 @@ async fn test_connection_notifies_broker_stop_on_close() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Contract test: when the per-IP cap rejects a connect, the broker
-/// reservation made by the successful `start` is still released — the RAII
-/// guard in `connect` reports a zero-traffic stop, so the ticket row does
-/// not linger until its TTL.
+/// Contract test: a handshake refused by the per-IP cap never reaches the
+/// broker — the cap check runs before `broker.start_connection` (strix
+/// tunnel-server_5889 vuln-0004: refused handshakes must not spend a
+/// broker POST carrying the ~2.2 KB tunnel payload). With no broker
+/// reservation ever created, no stop notification may be reported either.
 #[serial_test::serial(config, manager)]
 #[tokio::test]
 async fn test_connection_per_ip_cap_rejection_notifies_stop() -> anyhow::Result<()> {
@@ -536,8 +537,9 @@ async fn test_connection_per_ip_cap_rejection_notifies_stop() -> anyhow::Result<
     let _cap_restore = SessionCapRestore::snapshot();
     config::get().write().unwrap().max_sessions_per_remote = Some(0);
 
-    // The stop may arrive while the handshake is still being refused;
-    // the matcher must be live before the guard can drop.
+    // The matcher must be live before the guard can drop; with the
+    // pre-broker cap check it must stay EMPTY (no reservation was ever
+    // created, so no stop may be reported).
     let captured: StopCapture = Arc::new(Mutex::new(None));
     let stop_mock = broker_stop_mock(&mut server, Some(captured.clone()));
 
@@ -546,14 +548,19 @@ async fn test_connection_per_ip_cap_rejection_notifies_stop() -> anyhow::Result<
     // The server rejects before creating a Session; the stream just dies.
     let _ = client_stream.shutdown().await;
 
+    // Give any (incorrect) detached stop notification a chance to fire,
+    // then assert none arrived.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     assert!(
-        wait_for_stop_capture(&captured).await,
-        "broker reservation from a cap-rejected start was never stopped"
+        captured.lock().unwrap().is_none(),
+        "cap-rejected handshake must not reach the broker (no reservation, no stop report)"
     );
-    let body = captured_json(&captured);
-    assert_eq!(body["sent"], serde_json::json!(0), "no traffic relayed");
-    assert_eq!(body["recv"], serde_json::json!(0), "no traffic relayed");
-    stop_mock.assert();
+    let session_manager = SessionManager::get_instance();
+    assert_eq!(
+        session_manager.count(),
+        0,
+        "cap-rejected handshake must not register a session"
+    );
     Ok(())
 }
 

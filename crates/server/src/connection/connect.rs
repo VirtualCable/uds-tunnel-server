@@ -129,6 +129,52 @@ where
     W: AsyncWriteExt + Send + Unpin + 'static,
 {
     let session_manager = SessionManager::get_instance();
+
+    // Optional per-remote-IP cap: when the config sets
+    // `max_sessions_per_remote`, refuse to add the session and stall the
+    // response for one second so the client cannot distinguish "per-IP
+    // cap" from "broker slow" or "transient network hiccup". No O(N) scan
+    // runs when the cap is disabled (the default).
+    //
+    // This check runs BEFORE the broker round-trip: every refused
+    // handshake used to spend a broker POST carrying the ~2.2 KB ML-KEM
+    // tunnel payload, so an unauthenticated 57-byte `Open` drove a 41x
+    // byte amplification against the broker (strix tunnel-server_5889
+    // vuln-0004). The per-IP cap is the pre-auth rate limit: refused
+    // connections never reach the broker.
+    //
+    // Trust boundary: with `use_proxy_protocol` enabled, `src_ip` comes
+    // from the PROXY v2 header and is only as trustworthy as the peer
+    // that wrote it. Who may reach the server (and who may speak PROXY
+    // v2 to it) is a deployment decision enforced at the firewall/routing
+    // layer, exactly as for any PROXY-speaking service (HAProxy, nginx,
+    // Envoy); the per-IP cap is defense-in-depth, not a network boundary.
+    // Keying the cap on the raw TCP peer instead would break the intended
+    // posture: behind a frontend, every legitimate client shares the
+    // frontend's address.
+    //
+    // Compute the predicate synchronously and drop the config read-lock
+    // before any `.await` so the guard does not cross an await point
+    // (which would break `tokio::spawn`).
+    let per_remote_cap = config::get()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .max_sessions_per_remote;
+    if let Some(per_remote) = per_remote_cap
+        && session_manager.count_by_remote(src_ip) >= per_remote
+    {
+        log::warn!(
+            "Per-remote-IP session cap hit for {} ({} sessions at cap {}); \
+             raise `max_sessions_per_remote` in the server config if this is \
+             legitimate load; stalling",
+            src_ip.ip(),
+            session_manager.count_by_remote(src_ip),
+            per_remote
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        return Err(anyhow::anyhow!("session cap for remote {} reached", src_ip.ip()));
+    }
+
     let broker = broker::get();
     match broker.start_connection(ticket, src_ip).await {
         // One ticket may name several remotes (`channel_count =
@@ -142,46 +188,6 @@ where
             // the reservation (see `BrokerAllocation`).
             let mut broker_alloc = BrokerAllocation::new(ticket_info.notify_ticket());
             ticket_info.validate()?; // Ensure ticket info is valid for our purposes
-
-            // Optional per-remote-IP cap: when the config sets
-            // `max_sessions_per_remote`, refuse to add the session and
-            // stall the response for one second so the client cannot
-            // distinguish "per-IP cap" from "broker slow" or "transient
-            // network hiccup". No O(N) scan runs when the cap is
-            // disabled (the default).
-            //
-            // Trust boundary: with `use_proxy_protocol` enabled, `src_ip`
-            // comes from the PROXY v2 header and is only as trustworthy as
-            // the peer that wrote it. Who may reach the server (and who
-            // may speak PROXY v2 to it) is a deployment decision enforced
-            // at the firewall/routing layer, exactly as for any
-            // PROXY-speaking service (HAProxy, nginx, Envoy); the per-IP
-            // cap is defense-in-depth, not a network boundary. Keying the
-            // cap on the raw TCP peer instead would break the intended
-            // posture: behind a frontend, every legitimate client shares
-            // the frontend's address.
-            //
-            // Compute the predicate synchronously and drop the config
-            // read-lock before any `.await` so the guard does not
-            // cross an await point (which would break `tokio::spawn`).
-            let per_remote_cap = config::get()
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .max_sessions_per_remote;
-            if let Some(per_remote) = per_remote_cap
-                && session_manager.count_by_remote(src_ip) >= per_remote
-            {
-                log::warn!(
-                    "Per-remote-IP session cap hit for {} ({} sessions at cap {}); \
-                     raise `max_sessions_per_remote` in the server config if this is \
-                     legitimate load; stalling",
-                    src_ip,
-                    session_manager.count_by_remote(src_ip),
-                    per_remote
-                );
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                return Err(anyhow::anyhow!("session cap for remote {} reached", src_ip.ip()));
-            }
 
             let stop = Trigger::new();
             let shared_secret = ticket_info.get_shared_secret()?;
