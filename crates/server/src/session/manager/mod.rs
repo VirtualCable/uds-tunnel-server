@@ -80,6 +80,11 @@ impl SessionManager {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .max_sessions();
+        let per_remote_cap = config::get()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .max_sessions_per_remote;
+        let src_ip = session.src_ip();
         let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if sessions.len() >= max {
             log::warn!(
@@ -96,6 +101,35 @@ impl SessionManager {
                 sessions.len(),
                 max
             ));
+        }
+        // Per-remote-IP cap, re-checked atomically with the insert: the
+        // pre-broker check in `connect()` and this registration are two
+        // different critical sections, so two concurrent handshakes from
+        // one source IP could both pass the first check and both
+        // register (TOCTOU — strix run tunnel-server_f5d4, vuln-0002).
+        // Counting and inserting under the same map write lock makes the
+        // cap a real bound. Rare path (the pre-broker check already
+        // rejects the sequential case), so no stall here.
+        if let Some(per_remote) = per_remote_cap {
+            let at_remote_cap = sessions
+                .values()
+                .filter(|s| s.src_ip().ip() == src_ip.ip())
+                .count()
+                >= per_remote;
+            if at_remote_cap {
+                log::warn!(
+                    "Refusing new session from {}: per-remote-IP cap {} reached at registration",
+                    src_ip.ip(),
+                    per_remote
+                );
+                // Same Drop semantics as the global-cap refusal above:
+                // the local `Session` is dropped, its proxy shuts down,
+                // and its `remove_session` call is a no-op.
+                return Err(anyhow::anyhow!(
+                    "session cap for remote {} reached at registration",
+                    src_ip.ip()
+                ));
+            }
         }
         let session = Arc::new(session);
         sessions.insert(session.id, session.clone());

@@ -841,3 +841,66 @@ async fn zero_idle_data_timeout_disables_the_cap() {
         .unwrap()
         .session_idle_data_timeout_secs = None;
 }
+
+/// Regression test (strix run tunnel-server_f5d4 vuln-0002): the
+/// per-remote-IP cap must also be enforced at registration, atomically
+/// with the insert. The pre-broker check in `connect()` and this
+/// registration are two different critical sections, so two concurrent
+/// handshakes from one source IP could otherwise both pass the first
+/// check and both register. Counting and inserting under the same map
+/// write lock makes the cap a real bound.
+#[serial_test::serial(config, manager)]
+#[tokio::test]
+async fn test_session_manager_per_ip_cap_atomic_at_registration() {
+    log::setup_logging("debug", log::LogType::Test);
+
+    let old_cap = config::get().read().unwrap().max_sessions_per_remote;
+    config::get().write().unwrap().max_sessions_per_remote = Some(1);
+
+    let manager = SessionManager::new();
+    let mk = |ip: &str| {
+        Session::new(
+            SharedSecret::new([0u8; 32]),
+            ticket::Ticket::new_random(),
+            Trigger::new(),
+            ip.parse().unwrap(),
+            vec!["127.0.0.1:1234".to_string()],
+        )
+    };
+
+    let first = manager.add_session(mk("127.0.0.1:1111"));
+    assert!(first.is_ok(), "first session from the IP must register");
+    assert_eq!(manager.count(), 1);
+
+    // Same IP, different source port: registration must refuse (the
+    // TOCTOU backstop; the sequential case is already rejected by the
+    // pre-broker check in connect()).
+    let second = manager
+        .add_session(mk("127.0.0.1:2222"))
+        .map_err(|e| e.to_string());
+    assert!(
+        matches!(second, Err(ref m) if m.contains("session cap for remote")),
+        "per-IP cap must refuse a second session from the same IP at registration, got: {:?}",
+        second
+    );
+    assert_eq!(
+        manager.count(),
+        1,
+        "refused registration must not leave a session behind"
+    );
+
+    // A different source IP is not affected by the cap.
+    let third = manager.add_session(mk("127.0.0.2:1111"));
+    assert!(
+        third.is_ok(),
+        "a different source IP must not be capped: {:?}",
+        third
+    );
+    assert_eq!(manager.count(), 2);
+
+    manager.remove_session(first.as_ref().unwrap().id());
+    config::get()
+        .write()
+        .unwrap()
+        .max_sessions_per_remote = old_cap;
+}
