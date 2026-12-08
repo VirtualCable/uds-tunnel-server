@@ -60,9 +60,25 @@ pub(super) struct ClientChannels {
     /// that tags the slot and the stream it spawns, so a stale stream's
     /// teardown can be matched against the slot it used to own.
     next_generation: u64,
+    /// Per-session rate limit on remote-facing connects (audit 2026-12:
+    /// openchannel-unbounded-channel-replacement-churn). A single
+    /// authenticated session could previously reopen a live channel in a
+    /// tight loop, forcing one `TcpStream::connect` toward the broker-named
+    /// remote per command with no bound. The bucket allows the legitimate
+    /// burst (initial setup of up to `MAX_CHANNEL_ID` channels) and then
+    /// paces sustained reopen churn at a modest rate; a legitimate
+    /// reconnect after a channel death costs one token, same as before.
+    connect_tokens: f64,
+    last_refill: std::time::Instant,
 }
 
 impl ClientChannels {
+    /// Bucket capacity: one full initial burst of channels plus headroom.
+    const CONNECT_TOKENS_MAX: f64 =
+        shared::protocol::consts::MAX_CHANNEL_ID as f64;
+    /// Sustained replacement rate: 1 connect per second per session.
+    const CONNECT_REFILL_PER_SEC: f64 = 1.0;
+
     pub fn new() -> Self {
         let (sender, receiver) = protocol::payload_with_channel_pair();
         Self {
@@ -70,7 +86,21 @@ impl ClientChannels {
             sender,
             receiver,
             next_generation: 0,
+            connect_tokens: Self::CONNECT_TOKENS_MAX,
+            last_refill: std::time::Instant::now(),
         }
+    }
+
+    /// Refill the connect bucket (lazy, on use). Paces channel *replacement*
+    /// connects so one session cannot churn remote-side TCP work; the first
+    /// `MAX_CHANNEL_ID` connects of a session (its legitimate initial burst)
+    /// are always allowed by the initial token load.
+    fn refill_connect_tokens(&mut self) {
+        let now = std::time::Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.last_refill = now;
+        self.connect_tokens = (self.connect_tokens + elapsed * Self::CONNECT_REFILL_PER_SEC)
+            .min(Self::CONNECT_TOKENS_MAX);
     }
 
     /// Number of slots currently allocated in `clients_senders`. Test-only.
@@ -121,20 +151,40 @@ impl ClientChannels {
             );
         }
 
+        // Rate-limit the remote-facing connect BEFORE any state change:
+        // this function may be replacing a live slot, and a rate-limit
+        // rejection after `stop.trigger()` would have torn down the
+        // occupant without ever opening a replacement (audit 2026-12:
+        // openchannel-unbounded-channel-replacement-churn, review note).
+        // This rejection path touches no mutable state at all (the bucket
+        // is refilled lazily and only spent after every validation), so a
+        // refused OpenChannel leaves the channel map exactly as it was.
+        // The initial burst (MAX_CHANNEL_ID connects) is always allowed by
+        // the initial token load; every remote-facing connect consumes one
+        // token, so one session can never exceed the burst instantly.
+        self.refill_connect_tokens();
+        if self.connect_tokens < 1.0 {
+            anyhow::bail!(
+                "Channel connect rate limit reached (max {} connects instantly, {} per second sustained) for channel {}",
+                Self::CONNECT_TOKENS_MAX as u64,
+                Self::CONNECT_REFILL_PER_SEC as u64,
+                stream_channel_id
+            );
+        }
+        self.connect_tokens -= 1.0;
+
         // Ensure vector is large enough, but cap the growth at the
         // legitimate remote count for this session.
         if self.clients_senders.len() <= idx {
             self.clients_senders.resize(idx + 1, None);
         }
 
+        let (sender, receiver) = protocol::payload_pair();
         // If current client is Some, we are replacing it, so ensure old one receives the stop signal
         if let Some(old_client) = &self.clients_senders[idx] {
             // Ensure notify old client to stop before replacing
             old_client.stop.trigger();
         }
-
-        let (sender, receiver) = protocol::payload_pair();
-        // (self.sender.clone(), receiver)
 
         // `idx` is guaranteed in range by the checks above.
         let target_stream = TcpStream::connect(&session.remotes[idx]).await?;

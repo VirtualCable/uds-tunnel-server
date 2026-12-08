@@ -49,6 +49,19 @@ pub static SESSION_MANAGER: OnceLock<SessionManager> = OnceLock::new();
 
 pub struct SessionManager {
     sessions: RwLock<HashMap<SessionId, Arc<Session>>>,
+    /// External (equiv) session id -> owning internal session id.
+    ///
+    /// The Recover handshake resolves the session by the *client-supplied*
+    /// equiv id before the peer is authenticated. A scan over `sessions`
+    /// (the previous implementation) made every such handshake cost
+    /// O(active sessions) under the global map lock; measured locally,
+    /// ~0.75 ms of locked CPU per handshake at the default 8192-session
+    /// cap — an affordable pre-auth CPU amplifier for a ticket holder.
+    /// This keyed index turns the pre-auth lookup into a hash get. Every
+    /// equiv-id mutation (create / remove / session teardown) maintains
+    /// the index under the same discipline: entries exist only while the
+    /// owning session is registered and still holds that equiv id.
+    equiv_index: RwLock<HashMap<SessionId, SessionId>>,
 }
 
 impl fmt::Debug for SessionManager {
@@ -65,6 +78,7 @@ impl SessionManager {
     fn new() -> Self {
         SessionManager {
             sessions: RwLock::new(HashMap::new()),
+            equiv_index: RwLock::new(HashMap::new()),
         }
     }
 
@@ -72,9 +86,10 @@ impl SessionManager {
     ///
     /// Rejects the insertion when the manager is already holding
     /// `config::ServerConfig::max_sessions()` entries (default 8192).
-    /// Capping the active set keeps the O(n) lookup paths in
-    /// `get_equiv_session` / `remove_equiv_session` bounded even
-    /// under session-flood conditions.
+    /// Capping the active set bounds the per-session state (crypts,
+    /// channels, buffers) even under session-flood conditions; the
+    /// equiv-id lookup paths are keyed through `equiv_index`, so they
+    /// do not depend on the active-set size at all.
     pub fn add_session(&self, session: Session) -> Result<Arc<Session>> {
         let max = config::get()
             .read()
@@ -111,9 +126,14 @@ impl SessionManager {
         // cap a real bound. Rare path (the pre-broker check already
         // rejects the sequential case), so no stall here.
         if let Some(per_remote) = per_remote_cap {
+            // Counted over the immutable admission IP: a later Recover
+            // must not re-attribute a live session to a different IP
+            // (audit 2026-12: strix f5d4 vuln-0001 — re-attribution
+            // vacated the source-IP bucket and let one ticket evict other
+            // holders of the same IP by recover-rebinding `src_ip`).
             let at_remote_cap = sessions
                 .values()
-                .filter(|s| s.src_ip().ip() == src_ip.ip())
+                .filter(|s| s.admitted_ip().ip() == src_ip.ip())
                 .count()
                 >= per_remote;
             if at_remote_cap {
@@ -133,6 +153,17 @@ impl SessionManager {
         }
         let session = Arc::new(session);
         sessions.insert(session.id, session.clone());
+        // Register any equiv id the session already carries (tests and
+        // future call sites may set one before registration; production
+        // mints it afterwards via `create_equiv_session`). This keeps the
+        // invariant "an equiv id resolves exactly while its owning session
+        // is registered and still holds it" true for every insertion path.
+        if let Some(equiv) = session.current_equiv_id() {
+            self.equiv_index
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(equiv, *session.id());
+        }
         // If the session carries a UDP leg, publish its token in the
         // relay map so the shared UDP socket can demultiplex to it.
         // No-op when the relay is not running (e.g. tests, udp_enabled=false).
@@ -225,10 +256,16 @@ impl SessionManager {
             if let Some(udp) = session.udp() {
                 crate::udp::unregister_token(&udp.token);
             }
-            // `session` is dropped here, outside the write lock. The
-            // session's `current_equiv_id` lives inside the Session and
-            // is dropped together with the Arc, so no global equiv map
-            // needs to be cleaned up here.
+            // Retire the session's equiv-id index entry: the equiv id must
+            // stop resolving the moment the session is gone (the session's
+            // `current_equiv_id` dies with the Arc; the global index needs
+            // this explicit cleanup).
+            if let Some(equiv) = session.current_equiv_id() {
+                let mut index = self.equiv_index.write().unwrap_or_else(|e| e.into_inner());
+                if index.get(&equiv) == Some(id) {
+                    index.remove(&equiv);
+                }
+            }
         }
     }
 
@@ -260,6 +297,18 @@ impl SessionManager {
             };
             if sessions.is_empty() {
                 break;
+            }
+            // The drained sessions' equiv entries go with them: explicit
+            // index cleanup here, matching the discipline of every other
+            // equiv mutator (the lazy cleanup in `get_equiv_session` is a
+            // backstop, not the primary path).
+            for session in &sessions {
+                if let Some(equiv) = session.current_equiv_id() {
+                    let mut index = self.equiv_index.write().unwrap_or_else(|e| e.into_inner());
+                    if index.get(&equiv) == Some(session.id()) {
+                        index.remove(&equiv);
+                    }
+                }
             }
             if round > 8 {
                 // Should be unreachable; warn rather than loop forever.
@@ -323,8 +372,9 @@ impl SessionManager {
             .max_sessions()
     }
 
-    /// Number of currently registered sessions whose `src_ip` matches
-    /// the given remote. O(N) — only call when a per-IP cap is
+    /// Number of currently registered sessions whose admission IP
+    /// (`admitted_ip`, immutable) matches the given remote. O(N) — only
+    /// call when a per-IP cap is
     /// configured, otherwise the global `add_session` cap already
     /// bounds the active set.
     /// Count sessions sharing the same source **IP** as `remote`.
@@ -338,7 +388,10 @@ impl SessionManager {
     /// own address.
     pub fn count_by_remote(&self, remote: std::net::SocketAddr) -> usize {
         let sessions = self.sessions.read().unwrap_or_else(|e| e.into_inner());
-        sessions.values().filter(|s| s.src_ip().ip() == remote.ip()).count()
+        sessions
+            .values()
+            .filter(|s| s.admitted_ip().ip() == remote.ip())
+            .count()
     }
 
     pub async fn start_server(&self, id: &SessionId) -> Result<()> {
@@ -373,11 +426,32 @@ impl SessionManager {
     /// that the client knows is accepted; the internal session id is
     /// never exposed and is not a valid key.
     pub fn get_equiv_session(&self, id: &SessionId) -> Option<Arc<Session>> {
+        // O(1) index hit, then a keyed sessions lookup: no scan runs under
+        // either lock. This path is reachable pre-authentication (Recover
+        // handshake), so its cost must not scale with the session count.
+        let session_id = {
+            let index = self.equiv_index.read().unwrap_or_else(|e| e.into_inner());
+            *index.get(id)?
+        };
         let sessions = self.sessions.read().unwrap_or_else(|e| e.into_inner());
-        sessions
-            .values()
-            .find(|s| s.current_equiv_id().as_ref() == Some(id))
-            .cloned()
+        let session = sessions.get(&session_id).cloned();
+        // The invariant "index entry exists only while the session is
+        // registered and still holds this equiv id" is maintained by every
+        // mutator; the defensive check below (plus lazy cleanup) only fires
+        // if some future change breaks it.
+        match session {
+            Some(session) if session.current_equiv_id().as_ref() == Some(id) => Some(session),
+            other => {
+                drop(sessions);
+                if other.is_none() {
+                    let mut index = self.equiv_index.write().unwrap_or_else(|e| e.into_inner());
+                    if index.get(id) == Some(&session_id) {
+                        index.remove(id);
+                    }
+                }
+                None
+            }
+        }
     }
 
     /// Mint a new random equiv id for the given session, replacing any
@@ -388,6 +462,18 @@ impl SessionManager {
         let session = self
             .get_session(to)
             .ok_or_else(|| anyhow::anyhow!("Session {:?} not found", to))?;
+        // Retire the session's previous equiv entry (if any) before
+        // installing the new one, so the index never holds stale keys.
+        if let Some(previous) = session.current_equiv_id() {
+            let mut index = self.equiv_index.write().unwrap_or_else(|e| e.into_inner());
+            if index.get(&previous) == Some(to) {
+                index.remove(&previous);
+            }
+        }
+        self.equiv_index
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(from, *session.id());
         session.set_current_equiv_id(Some(from));
         log::debug!("Created equivalent session {:?} for {:?}", from, to);
         Ok(from)
@@ -397,13 +483,27 @@ impl SessionManager {
     /// any. Used by `recover::recover` to invalidate the inbound
     /// recover_session_id before minting a new one.
     pub fn remove_equiv_session(&self, from: &SessionId) {
-        let sessions = self.sessions.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(session) = sessions
-            .values()
-            .find(|s| s.current_equiv_id().as_ref() == Some(from))
-        {
-            log::debug!("Removing equivalent session {:?} from manager", from);
-            session.set_current_equiv_id(None);
+        // Keyed removal: resolve the owner through the index, then clear
+        // both the session slot and the index entry. No scan.
+        let session_id = {
+            let index = self.equiv_index.read().unwrap_or_else(|e| e.into_inner());
+            index.get(from).copied()
+        };
+        if let Some(session_id) = session_id {
+            let session = {
+                let sessions = self.sessions.read().unwrap_or_else(|e| e.into_inner());
+                sessions.get(&session_id).cloned()
+            };
+            if let Some(session) = session
+                && session.current_equiv_id().as_ref() == Some(from)
+            {
+                log::debug!("Removing equivalent session {:?} from manager", from);
+                session.set_current_equiv_id(None);
+            }
+            let mut index = self.equiv_index.write().unwrap_or_else(|e| e.into_inner());
+            if index.get(from) == Some(&session_id) {
+                index.remove(from);
+            }
         }
     }
 

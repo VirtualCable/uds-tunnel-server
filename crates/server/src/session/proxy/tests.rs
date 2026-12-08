@@ -561,6 +561,62 @@ async fn slot_generation_tracks_the_latest_create_client() -> Result<()> {
     Ok(())
 }
 
+// Audit regression (openchannel-unbounded-channel-replacement-churn):
+// reopening a live channel forces a remote-facing TcpStream::connect per
+// OpenChannel command. The per-session token bucket must reject unbounded
+// churn: the initial burst (MAX_CHANNEL_ID connects) is allowed, the next
+// immediate reopen is refused, and a paced retry succeeds once a token
+// refills. The legitimate reconnect-after-death path still works.
+#[serial_test::serial(manager)]
+#[tokio::test]
+async fn channel_reopen_churn_is_rate_limited() -> Result<()> {
+    use super::channels::ClientChannels;
+    use shared::protocol::consts::MAX_CHANNEL_ID;
+
+    let (host_port, stop_server, _server_tx, _server_rx) = create_test_server().await;
+    let mut channels = ClientChannels::new();
+
+    // One session naming the test server as every remote, so each of the
+    // MAX_CHANNEL_ID channels maps to a valid remote index.
+    let remotes = vec![host_port.clone(); MAX_CHANNEL_ID as usize];
+    let session = Session::new(
+        SharedSecret::new([0u8; 32]),
+        Ticket::new_random(),
+        Trigger::new(),
+        "127.0.0.1:0".parse().unwrap(),
+        remotes,
+    );
+    let session = std::sync::Arc::new(session);
+
+    // Initial burst: up to MAX_CHANNEL_ID connects must all succeed.
+    for i in 0..MAX_CHANNEL_ID {
+        channels
+            .create_client(i + 1, session.clone())
+            .await
+            .unwrap_or_else(|e| panic!("burst connect {} must be allowed: {e}", i + 1));
+    }
+
+    // Sustained churn: the next immediate reopen must be refused.
+    let err = channels
+        .create_client(1, session.clone())
+        .await
+        .expect_err("churn connect beyond the burst must be rate limited");
+    assert!(
+        err.to_string().contains("rate limit"),
+        "unexpected error: {err}"
+    );
+
+    // Paced retry: after one refill interval a connect is allowed again.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    channels
+        .create_client(1, session)
+        .await
+        .expect("paced reconnect after refill must succeed");
+
+    stop_server.trigger();
+    Ok(())
+}
+
 // B1 regression (end to end): a stop notice carrying a generation that no
 // longer owns the channel slot must be ignored by the proxy.
 //

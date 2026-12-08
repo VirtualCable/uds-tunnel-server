@@ -294,6 +294,46 @@ async fn test_remove_equiv_session() {
     assert!(manager.get_equiv_session(&equiv_session_id).is_none());
 }
 
+/// Index invariants (audit 2026-12): the global equiv index must resolve
+/// an equiv id exactly while its owning session is registered and still
+/// holds it — across create, re-mint, explicit removal and teardown.
+#[serial_test::serial(config, manager)]
+#[tokio::test]
+async fn test_equiv_index_invariants() {
+    let manager = SessionManager::new();
+    let session = manager
+        .add_session(new_session_for_test("127.0.0.1:1234"))
+        .unwrap();
+
+    // create: the minted id resolves to the owning session.
+    let e1 = manager.create_equiv_session(session.id()).unwrap();
+    assert!(Arc::ptr_eq(
+        &manager.get_equiv_session(&e1).unwrap(),
+        &session
+    ));
+
+    // re-mint: the previous id stops resolving; only the new one does.
+    let e2 = manager.create_equiv_session(session.id()).unwrap();
+    assert!(
+        manager.get_equiv_session(&e1).is_none(),
+        "re-mint must retire the previous equiv id"
+    );
+    assert!(manager.get_equiv_session(&e2).is_some());
+
+    // explicit removal: the id stops resolving and can be re-minted.
+    manager.remove_equiv_session(&e2);
+    assert!(manager.get_equiv_session(&e2).is_none());
+
+    // teardown: a live equiv id dies with its session.
+    let e3 = manager.create_equiv_session(session.id()).unwrap();
+    manager.remove_session(session.id());
+    assert!(
+        manager.get_equiv_session(&e3).is_none(),
+        "session teardown must retire its equiv id"
+    );
+    assert!(manager.get_session(session.id()).is_none());
+}
+
 /// `remove_session` must clear the session's current equiv id so it
 /// stops resolving once the session is gone. The equiv id lives
 /// inside the `Session` (one slot per session), so removing the
@@ -888,6 +928,33 @@ async fn test_session_manager_per_ip_cap_atomic_at_registration() {
         1,
         "refused registration must not leave a session behind"
     );
+
+    // Audit regression (strix f5d4 vuln-0001): an authenticated Recover
+    // from a different source IP re-points `src_ip`, but the per-IP cap
+    // counts the immutable admission IP, so the original IP's bucket keeps
+    // holding this session and no vacate-and-evict cycle is possible.
+    {
+        let first = first.as_ref().unwrap();
+        assert_eq!(first.src_ip().ip().to_string(), "127.0.0.1");
+        assert_eq!(first.admitted_ip().ip().to_string(), "127.0.0.1");
+        first.set_ip("198.51.100.9:31337".parse().unwrap()); // authenticated Recover re-attach
+        assert_eq!(first.src_ip().ip().to_string(), "198.51.100.9");
+        assert_eq!(
+            first.admitted_ip().ip().to_string(),
+            "127.0.0.1",
+            "admission IP must stay pinned at the admitting address"
+        );
+        assert_eq!(
+            manager.count_by_remote("127.0.0.1:9".parse().unwrap()),
+            1,
+            "the moved session must still count for its admission IP"
+        );
+        assert_eq!(
+            manager.count_by_remote("198.51.100.9:9".parse().unwrap()),
+            0,
+            "the moved session must not count for the Recover IP"
+        );
+    }
 
     // A different source IP is not affected by the cap.
     let third = manager.add_session(mk("127.0.0.2:1111"));

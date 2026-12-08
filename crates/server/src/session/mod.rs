@@ -401,6 +401,12 @@ pub struct Session {
 
     // Ip of the client connected
     src_ip: RwLock<SocketAddr>,
+    // Immutable admission identity (audit 2026-12: strix f5d4 vuln-0001).
+    // The per-remote-IP session cap must count an address the client cannot
+    // change by recovering, so admission accounting uses the address that
+    // admitted the session. Set at construction and never modified; `set_ip`
+    // keeps updating `src_ip` for logging/stat purposes only.
+    admitted_ip: SocketAddr,
 
     // UDP relay leg state, `Some` only when both the broker flag and the
     // server config allowed it at connect time. Cleared by the relay's
@@ -526,6 +532,7 @@ impl Session {
             rekey_prk,
             current_equiv_id: RwLock::new(None),
             src_ip: RwLock::new(src_ip),
+            admitted_ip: src_ip,
             remotes,
             udp: RwLock::new(None),
             server_stream_slot: RwLock::new(None),
@@ -569,13 +576,25 @@ impl Session {
         }
     }
 
-    /// Returns the current `src_ip` recorded for this session.
-    /// Cheap (single read-lock); used by `SessionManager::count_by_remote`.
+    /// Returns the current `src_ip` recorded for this session. Cheap
+    /// (single read-lock); used by the UDP relay's return-path pin
+    /// (`udp/mod.rs`), logging and stats. Admission accounting uses
+    /// `admitted_ip()`, never this value.
     pub fn src_ip(&self) -> SocketAddr {
         // Ignore the poison: if the lock was poisoned by a previous
         // panic we still want the inner value back so the caller can
         // continue to operate on the session.
         *self.src_ip.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The address that admitted this session (audit 2026-12: strix f5d4
+    /// vuln-0001). Immutable for the session's lifetime: the per-remote-IP
+    /// admission cap must not be changed by a later Recover from a
+    /// different source address, or a single ticket could evict-and-vacate
+    /// its per-IP slot by re-attaching from another IP. Logging and stats
+    /// keep using `src_ip`, which may move with an authenticated Recover.
+    pub fn admitted_ip(&self) -> SocketAddr {
+        self.admitted_ip
     }
 
     pub async fn start_server(&self) -> Result<(ServerEndpoints, Arc<ServerStreamOwner>)> {

@@ -29,10 +29,16 @@
 
 // Authors: Adolfo Gómez, dkmaster at dkmon dot com
 
-// This module is intentionally empty. An equiv id is a per-session
-// slot (`Session::current_equiv_id`), not a global map: `add_session`
-// does not mint one, and each Recover invalidates the previous id
-// before installing the new one, so a live session holds at most one
-// equiv id and a dead session takes its id with it (the value is
-// dropped together with the `Arc<Session>`). Kept as a placeholder
-// for any future constants the manager might need.
+// This module holds no constants today (kept as a placeholder for
+// future ones). Note on equiv-id state, updated by the audit of
+// 2026-12: the *value* of an equiv id still lives per-session
+// (`Session::current_equiv_id`), and a live session holds at most one,
+// invalidated before each re-mint. Resolution, however, is indexed by
+// the manager's global `equiv_index` (equiv id -> owning session id),
+// because resolving a client-supplied equiv id happens pre-auth on
+// every Recover handshake and must be O(1), not an O(N) scan of the
+// session map. The index is maintained by `create_equiv_session`,
+// `remove_equiv_session`, `add_session`, `remove_session` and the
+// shutdown drain, with owner guards on every removal; the lazy cleanup
+// in `get_equiv_session` is a backstop for entries whose owner broke
+// the discipline, not the primary path.
