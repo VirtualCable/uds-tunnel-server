@@ -13,8 +13,7 @@ license = "BSD-3-Clause"
 # Utilities
 anyhow = "1.0"
 thiserror = "2.0"
-zeroize = { version = "1.8", features = ["derive"] }
-chrono = { version = "0.4" }
+zeroize = { version = "1.9", features = ["derive"] }
 num_enum = "0.7"
 
 # randomness
@@ -26,7 +25,7 @@ rustls-native-certs = "0.8"
 
 # async & async TLS
 tokio-rustls = "0.26"
-tokio = { version = "1.53", features = [
+tokio = { version = "1.54", features = [
     "net",
     "io-util",
     "rt-multi-thread",
@@ -65,7 +64,7 @@ hkdf = "0.13"
 sha2 = "0.11"
 
 # Post-quantum cryptography
-libcrux-ml-kem = "0.0.10"
+libcrux-ml-kem = "0.0.12"
 
 # Logging
 tracing = "0.1"
